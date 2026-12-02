@@ -217,6 +217,8 @@ struct llama_context {
     size_t moe_cache_bytes() const;
     size_t moe_cache_resize(size_t size);
 
+    const llama_moe_cache * get_moe_cache() const { return moe_cache.get(); }
+
     //
     // training
     //
