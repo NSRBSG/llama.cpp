@@ -593,8 +593,9 @@ struct server_slot {
     }
 
     // at temp 0 both p and q are point masses, so rejection is the same as sample-and-match
+    // the sampler's temperature can change between reasoning and the answer
     bool use_spec_rejection() const {
-        return task && task->params.sampling.temp > 0.0f;
+        return task && (smpl ? common_sampler_get_active_temp(smpl.get()) : task->params.sampling.temp) > 0.0f;
     }
 
     void add_token(const completion_token_output & token) {
@@ -3895,7 +3896,7 @@ private:
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
+                            /* .temp     = */ slot.smpl ? common_sampler_get_active_temp(slot.smpl.get()) : slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
                         };
 

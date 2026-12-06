@@ -129,6 +129,9 @@ struct common_sampler {
         prev.clear();
 
         llama_sampler_reset(chain);
+        if (chain_reasoning) {
+            llama_sampler_reset(chain_reasoning);
+        }
     }
 
     void set_logits(struct llama_context * ctx, int idx) {
@@ -170,6 +173,20 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+    struct llama_sampler * chain_reasoning = nullptr; // nullptr when no reasoning override is set
+    float temp_reasoning = 0.0f;
+
+    bool is_reasoning() const {
+        if (!chain_reasoning || !rbudget) {
+            return false;
+        }
+        const auto state = common_reasoning_budget_get_state(rbudget);
+        return state == REASONING_BUDGET_COUNTING || state == REASONING_BUDGET_WAITING_UTF8 || state == REASONING_BUDGET_FORCING;
+    }
+
+    llama_sampler * active_chain() const {
+        return is_reasoning() ? chain_reasoning : chain;
+    }
 };
 
 std::string common_params_sampling::print() const {
@@ -201,6 +218,9 @@ struct common_sampler * common_sampler_init(
     }
     if (!std::isfinite(params.penalty_present)) {
         throw std::invalid_argument("penalty_present must be finite");
+    }
+    if (params.reasoning_penalty_present && !std::isfinite(*params.reasoning_penalty_present)) {
+        throw std::invalid_argument("reasoning_penalty_present must be finite");
     }
     const llama_vocab * vocab = llama_model_get_vocab(model);
     if (!common_grammar_value(params.grammar).empty()) {
@@ -319,8 +339,8 @@ struct common_sampler * common_sampler_init(
         }
     }
 
-    // reasoning budget sampler (skip when budget is unlimited unless a lazy grammar is active, which needs rbudget for thinking-block suppression)
-    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control)) {
+    // Lazy grammars, runtime control, and sampling overrides also need to track the reasoning state.
+    if (!params.reasoning_budget_start.empty() && !params.reasoning_budget_end.empty() && (params.grammar_lazy || params.reasoning_budget_tokens >= 0 || params.reasoning_control || params.has_reasoning_sampling())) {
         rbudget = common_reasoning_budget_init(
             vocab,
             {params.reasoning_budget_start},
@@ -439,7 +459,7 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
-    auto * result = new common_sampler {
+    common_sampler_ptr result(new common_sampler {
         /* .params  = */ params,
         /* .grmr    = */ grmr,
         /* .rbudget = */ rbudget,
@@ -449,9 +469,39 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
-    };
+    });
 
-    return result;
+    if (rbudget && params.has_reasoning_sampling()) {
+        auto reasoning_params = params.with_reasoning_overrides();
+        reasoning_params.grammar = {};
+        reasoning_params.grammar_lazy = false;
+        reasoning_params.grammar_triggers.clear();
+        reasoning_params.generation_prompt.clear();
+        reasoning_params.reasoning_budget_start.clear();
+        reasoning_params.reasoning_budget_end.clear();
+        reasoning_params.reasoning_budget_forced.clear();
+        reasoning_params.reasoning_budget_tokens = -1;
+        reasoning_params.reasoning_control = false;
+        reasoning_params.backend_sampling = false;
+        const uint32_t chain_seed = llama_sampler_get_seed(chain);
+        const uint32_t base_seed = params.seed == LLAMA_DEFAULT_SEED ? chain_seed : params.seed;
+        // Give the reasoning and answer chains separate random streams.
+        if (base_seed != LLAMA_DEFAULT_SEED) {
+            reasoning_params.seed = base_seed ^ 0xc2b2ae35u;
+        }
+
+        auto * reasoning = common_sampler_init(model, reasoning_params);
+        result->chain_reasoning = reasoning->chain;
+        result->temp_reasoning = reasoning_params.temp;
+        reasoning->chain = nullptr;
+        common_sampler_free(reasoning);
+        if (chain_seed == LLAMA_DEFAULT_SEED) {
+            const uint32_t rng_seed = base_seed == LLAMA_DEFAULT_SEED ? llama_sampler_get_seed(result->chain_reasoning) : base_seed;
+            result->rng.seed(rng_seed ^ 0x9e3779b9u);
+        }
+    }
+
+    return result.release();
 }
 
 void common_sampler_free(struct common_sampler * gsmpl) {
@@ -462,6 +512,9 @@ void common_sampler_free(struct common_sampler * gsmpl) {
     llama_sampler_free(gsmpl->grmr);
     llama_sampler_free(gsmpl->rbudget);
     llama_sampler_free(gsmpl->chain);
+    if (gsmpl->chain_reasoning) {
+        llama_sampler_free(gsmpl->chain_reasoning);
+    }
 
     delete gsmpl;
 }
@@ -488,6 +541,9 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
 
     const auto tm = gsmpl->tm();
 
+    // The end tag belongs to the phase that produced it.
+    auto * chain = is_generated ? gsmpl->active_chain() : gsmpl->chain;
+
     // grammar_should_apply() checks the reasoning budget state, so calculate this before we accept
     const auto accept_grammar = is_generated && grammar_should_apply(gsmpl);
 
@@ -510,7 +566,10 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
         llama_sampler_accept(gsmpl->grmr, token);
     }
 
-    llama_sampler_accept(gsmpl->chain, token);
+    llama_sampler_accept(chain, token);
+    if (!is_generated && gsmpl->chain_reasoning) {
+        llama_sampler_accept(gsmpl->chain_reasoning, token);
+    }
 
     gsmpl->prev.push_back(token);
 }
@@ -533,6 +592,9 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .t_total_us      = */ 0,
+        /* .chain_reasoning = */ gsmpl->chain_reasoning ? llama_sampler_clone(gsmpl->chain_reasoning) : nullptr,
+        /* .temp_reasoning  = */ gsmpl->temp_reasoning,
     };
 }
 
@@ -543,10 +605,15 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
 
     GGML_ASSERT((src->grmr == nullptr) == (dst->grmr == nullptr));
     GGML_ASSERT((src->rbudget == nullptr) == (dst->rbudget == nullptr));
+    GGML_ASSERT((src->chain_reasoning == nullptr) == (dst->chain_reasoning == nullptr));
 
     llama_sampler_copy(src->grmr,    dst->grmr);
     llama_sampler_copy(src->rbudget, dst->rbudget);
     llama_sampler_copy(src->chain,   dst->chain);
+    if (src->chain_reasoning) {
+        llama_sampler_copy(src->chain_reasoning, dst->chain_reasoning);
+        dst->temp_reasoning = src->temp_reasoning;
+    }
 
     dst->params     = src->params;
     dst->prev       = src->prev;
@@ -572,6 +639,11 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
         auto & data = data_smpl;
 
         data = llama_perf_sampler(gsmpl->chain);
+        if (gsmpl->chain_reasoning) {
+            const auto reasoning = llama_perf_sampler(gsmpl->chain_reasoning);
+            data.t_sample_ms += reasoning.t_sample_ms;
+            data.n_sample += reasoning.n_sample;
+        }
 
         // note: the sampling time includes the samplers time + extra time spent in common/sampling
         LOG_INF("%s:    sampling time = %10.2f ms\n", __func__, t_sampling_ms);
@@ -611,6 +683,14 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+float common_sampler_get_active_temp(const struct common_sampler * gsmpl) {
+    return gsmpl->is_reasoning() ? gsmpl->temp_reasoning : gsmpl->params.temp;
+}
+
+bool common_sampler_is_reasoning(const struct common_sampler * gsmpl) {
+    return gsmpl->is_reasoning();
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -621,7 +701,7 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     auto & grmr  = gsmpl->grmr;
     auto & rbudget = gsmpl->rbudget;
-    auto & chain = gsmpl->chain;
+    auto * chain = gsmpl->active_chain();
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
     gsmpl->set_logits(ctx, idx);
@@ -759,6 +839,13 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     for (; i < draft.size(); i++) {
         // leaves the target distribution in the candidate array
         const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+
+        // A draft can cross into a greedy phase, which has no target probabilities.
+        if (gsmpl->chain_reasoning && common_sampler_get_active_temp(gsmpl) <= 0.0f) {
+            common_sampler_accept(gsmpl, id_tgt, true);
+            result.push_back(id_tgt);
+            break;
+        }
 
         const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
         const auto & q     = draft_q[i];
@@ -908,6 +995,16 @@ std::string common_sampler_print(const struct common_sampler * gsmpl) {
         const auto * smpl = llama_sampler_chain_get(gsmpl->chain, i);
         result += std::string("-> ");
         result += std::string(llama_sampler_name(smpl)) + " ";
+    }
+
+    if (gsmpl->chain_reasoning) {
+        result += "| reasoning logits ";
+        for (int i = 0; i < llama_sampler_chain_n(gsmpl->chain_reasoning); i++) {
+            const auto * smpl = llama_sampler_chain_get(gsmpl->chain_reasoning, i);
+            result += "-> ";
+            result += llama_sampler_name(smpl);
+            result += " ";
+        }
     }
 
     return result;

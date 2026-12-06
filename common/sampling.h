@@ -55,6 +55,12 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
+// temperature of the chain that samples the next token
+float common_sampler_get_active_temp(const struct common_sampler * gsmpl);
+
+// true if the next token is sampled with the reasoning overrides
+bool common_sampler_is_reasoning(const struct common_sampler * gsmpl);
+
 // extended sampling implementation:
 //
 // - set logits

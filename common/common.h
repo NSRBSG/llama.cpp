@@ -10,6 +10,7 @@
 
 #include <array>
 #include <list>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -300,6 +301,32 @@ struct common_params_sampling {
     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
     std::string               reasoning_budget_message;        // message injected before end tag when budget exhausted
     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
+
+    std::optional<float>   reasoning_temp;
+    std::optional<int32_t> reasoning_top_k;
+    std::optional<float>   reasoning_top_p;
+    std::optional<float>   reasoning_min_p;
+    std::optional<float>   reasoning_penalty_present;
+
+    bool has_reasoning_sampling() const {
+        return reasoning_temp || reasoning_top_k || reasoning_top_p || reasoning_min_p || reasoning_penalty_present;
+    }
+
+    // Apply the overrides and clear them in the returned copy.
+    common_params_sampling with_reasoning_overrides() const {
+        auto result = *this;
+        result.temp            = reasoning_temp.value_or(temp);
+        result.top_k           = reasoning_top_k.value_or(top_k);
+        result.top_p           = reasoning_top_p.value_or(top_p);
+        result.min_p           = reasoning_min_p.value_or(min_p);
+        result.penalty_present = reasoning_penalty_present.value_or(penalty_present);
+        result.reasoning_temp.reset();
+        result.reasoning_top_k.reset();
+        result.reasoning_top_p.reset();
+        result.reasoning_min_p.reset();
+        result.reasoning_penalty_present.reset();
+        return result;
+    }
 
     bool backend_sampling = false;
 

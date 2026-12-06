@@ -193,6 +193,23 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
     add((new field_bool("post_sampling_probs", params.post_sampling_probs))
         ->set_desc("Return probabilities of top n_probs tokens after applying the sampling chain"));
 
+    auto reasoning_num = [](const char * name, auto member, double min, double max) {
+        return (new field_json(name))->set_handler([=](field_eval_context & ctx, const json & data) {
+            ctx.params.sampling.*member = std::clamp(data.at(name).get<double>(), min, max);
+        });
+    };
+    const double inf = std::numeric_limits<double>::infinity();
+    add(reasoning_num("reasoning_temperature", &common_params_sampling::reasoning_temp, 0, inf)
+        ->set_desc("Override temperature during reasoning (default: server setting)"));
+    add(reasoning_num("reasoning_top_k", &common_params_sampling::reasoning_top_k, 0, INT32_MAX)
+        ->set_desc("Override top_k during reasoning (default: server setting)"));
+    add(reasoning_num("reasoning_top_p", &common_params_sampling::reasoning_top_p, 0, 1)
+        ->set_desc("Override top_p during reasoning (default: server setting)"));
+    add(reasoning_num("reasoning_min_p", &common_params_sampling::reasoning_min_p, 0, 1)
+        ->set_desc("Override min_p during reasoning (default: server setting)"));
+    add(reasoning_num("reasoning_presence_penalty", &common_params_sampling::reasoning_penalty_present, -inf, inf)
+        ->set_desc("Override presence_penalty during reasoning (default: server setting)"));
+
     //
     // Speculative decoding params
     //

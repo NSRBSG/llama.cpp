@@ -39,8 +39,27 @@ json task_params::to_json(bool only_metrics) const {
         lora.push_back({{"id", it.first}, {"scale", it.second}});
     }
 
+    auto with_reasoning_sampling = [&](json settings) {
+        if (sampling.reasoning_temp) {
+            settings["reasoning_temperature"] = *sampling.reasoning_temp;
+        }
+        if (sampling.reasoning_top_k) {
+            settings["reasoning_top_k"] = *sampling.reasoning_top_k;
+        }
+        if (sampling.reasoning_top_p) {
+            settings["reasoning_top_p"] = *sampling.reasoning_top_p;
+        }
+        if (sampling.reasoning_min_p) {
+            settings["reasoning_min_p"] = *sampling.reasoning_min_p;
+        }
+        if (sampling.reasoning_penalty_present) {
+            settings["reasoning_presence_penalty"] = *sampling.reasoning_penalty_present;
+        }
+        return settings;
+    };
+
     if (only_metrics) {
-        return json {
+        return with_reasoning_sampling({
             {"seed",                      sampling.seed},
             {"temperature",               sampling.temp},
             {"dynatemp_range",            sampling.dynatemp_range},
@@ -83,7 +102,7 @@ json task_params::to_json(bool only_metrics) const {
             {"post_sampling_probs",       post_sampling_probs},
             {"backend_sampling",          sampling.backend_sampling},
             {"lora",                      lora},
-        };
+        });
     }
 
     auto grammar_triggers = json::array();
@@ -92,7 +111,7 @@ json task_params::to_json(bool only_metrics) const {
         grammar_triggers.push_back(ct.to_json());
     }
 
-    return json {
+    return with_reasoning_sampling({
         {"seed",                      sampling.seed},
         {"temperature",               sampling.temp},
         {"dynatemp_range",            sampling.dynatemp_range},
@@ -142,7 +161,7 @@ json task_params::to_json(bool only_metrics) const {
         {"post_sampling_probs",       post_sampling_probs},
         {"backend_sampling",          sampling.backend_sampling},
         {"lora",                      lora},
-    };
+    });
 }
 
 //
