@@ -117,6 +117,8 @@ add_library(${TARGET}
     trie.h
     unicode.cpp
     unicode.h
+    vram-governor.cpp
+    vram-governor.h
     jinja/lexer.cpp
     jinja/lexer.h
     jinja/parser.cpp
@@ -188,6 +190,9 @@ if (LLAMA_LLGUIDANCE)
 endif()
 
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
+if (WIN32)
+    target_link_libraries(${TARGET} PRIVATE dxgi pdh)
+endif()
 
 if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a
