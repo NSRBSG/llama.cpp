@@ -1014,11 +1014,57 @@ static std::pair<llama_model_ptr, llama_context_ptr> get_model_and_ctx(
     if (!lctx) {
         throw std::runtime_error("failed to create llama context");
     }
+    if (moe_cache_size == 0) {
+        GGML_ASSERT(llama_moe_cache_get_size(lctx.get()) == 0);
+        GGML_ASSERT(llama_moe_cache_resize(lctx.get(), 1024*1024) == 0);
+    }
     return std::make_pair(std::move(model), std::move(lctx));
 }
 
+static std::vector<float> get_logits_resized(llama_context * lctx, common_batch & batch, uint32_t n_vocab, size_t cache_size) {
+    auto resize = [lctx](size_t size) {
+        const size_t actual = llama_moe_cache_resize(lctx, size);
+        GGML_ASSERT(llama_moe_cache_get_size(lctx) == actual);
+        return actual;
+    };
+    const size_t initial = llama_moe_cache_get_size(lctx);
+    GGML_ASSERT(initial > 0 && batch.size() > 8);
+    GGML_ASSERT(resize(2*cache_size) == initial);
+
+    std::vector<float> ret;
+    ret.reserve((size_t) batch.size()*n_vocab);
+    for (int32_t pos = 0; pos < batch.size();) {
+        // After one padding slot, 1296 KiB fits three 288 KiB experts. A single token needs two.
+        const int32_t n = std::min(pos < 2 ? 1 : 2, batch.size() - pos);
+        if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(pos, n))) {
+            throw std::runtime_error("failed to decode batch");
+        }
+
+        if (pos == 0) {
+            const size_t shrunk = resize(1296*1024);
+            GGML_ASSERT(shrunk > 0 && shrunk < initial);
+        } else if (pos == 1) {
+            GGML_ASSERT(resize(768*1024) == 0);
+        } else if (pos == 2) {
+            GGML_ASSERT(resize(cache_size) == initial);
+        } else if (pos == 4) {
+            GGML_ASSERT(resize(0) == 0);
+        } else if (pos == 6) {
+            GGML_ASSERT(resize(cache_size) == initial);
+        }
+
+        for (int32_t i = 0; i < n; ++i) {
+            const float * logits = llama_get_logits_ith(lctx, i);
+            GGML_ASSERT(logits);
+            ret.insert(ret.end(), logits, logits + n_vocab);
+        }
+        pos += n;
+    }
+    return ret;
+}
+
 static std::vector<float> get_logits(
-        llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, bool encode = false) {
+        llama_model * model, llama_context * lctx, const std::vector<llama_token> & tokens, bool encode = false, size_t resize_cache_from = 0) {
     const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_ctx    = llama_n_ctx(lctx);
     const uint32_t n_tokens = tokens.size();
@@ -1031,6 +1077,9 @@ static std::vector<float> get_logits(
         if (llama_process(lctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get())) {
             throw std::runtime_error("failed to encode batch");
         }
+    }
+    if (resize_cache_from > 0) {
+        return get_logits_resized(lctx, batch, n_vocab, resize_cache_from);
     }
     if (llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
         throw std::runtime_error("failed to decode batch");
@@ -1440,6 +1489,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         llama_split_mode                split_mode;
         bool                            host_experts; // keep the experts in host memory, see host_experts_test
         size_t                          moe_cache_size;
+        bool                            moe_cache_resize = false;
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, bool host_experts = false, size_t moe_cache_size = 0)
             : devs(std::move(devs)), label(std::move(name)), split_mode(split_mode), host_experts(host_experts), moe_cache_size(moe_cache_size) {}
@@ -1487,6 +1537,9 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             const enum ggml_backend_dev_type type = ggml_backend_dev_type(devices_meta[0]);
             if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024);
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, resized", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024);
+                dev_configs.back().moe_cache_resize = true;
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // each GPU caches the layers assigned to it
                 if (devices_meta.size() > 1) {
@@ -1551,6 +1604,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     continue;
                 }
                 const llama_model_tensor_buft_override * overrides = dc.host_experts ? host_experts_overrides : nullptr;
+                const size_t resize_cache_from = dc.moe_cache_resize ? dc.moe_cache_size : 0;
 
                 // print test config first; should anything fail during model loading or inference, at least we know which test case caused it
                 LOG(template_row_cfg.c_str(), llama_arch_name(arch), dc.label.c_str(), config_name.c_str());
@@ -1575,7 +1629,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
                         model_and_ctx_dev = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
-                        logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode);
+                        logits_dev = get_logits(model_and_ctx_dev.first.get(), model_and_ctx_dev.second.get(), tokens, encode, resize_cache_from);
                         const double nmse_val = nmse(logits_cpu, logits_dev);
                         snprintf(nmse_str, sizeof(nmse_str), "(%.2e)", nmse_val);
                         status_nmse = "\033[1;32mOK\033[0m";
@@ -1655,7 +1709,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         {
                             auto model_and_ctx_roundtrip = get_model_and_ctx(nullptr, file, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size);
                             const std::vector<float> logits_roundtrip = get_logits(
-                                model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode);
+                                model_and_ctx_roundtrip.first.get(), model_and_ctx_roundtrip.second.get(), tokens, encode, resize_cache_from);
                             status_roundtrip = "\033[1;32mOK\033[0m";
                             GGML_ASSERT(logits_roundtrip.size() == logits_dev.size());
                             for (size_t i = 0; i < logits_roundtrip.size(); i++) {
