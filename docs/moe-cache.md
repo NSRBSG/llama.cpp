@@ -26,3 +26,30 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 - **Server command:** keep your own arguments (`-t`, `-c`, expert placement, load mode); the speeds and the free device memory depend on them.
 - **`--max-mib N`:** tunes a smaller cache than what fits on the device. The runs in `--out` are reused while the command stays the same, so trying another value is instant.
 - **`--markdown`:** prints Markdown tables to paste in a PR.
+
+## Elastic cache sizing
+
+With `llama-server`, add `--moe-cache-elastic` to a nonzero `--moe-cache-mib` to let other programs use the GPU memory held by the expert cache. The server shrinks the cache when GPU memory is tight and can grow it back up to the initial budget. Automatic monitoring uses DXGI on Windows. On other platforms the flag alone leaves monitoring off.
+
+| Argument | Effect |
+|---|---|
+| `--moe-cache-elastic` / `--no-moe-cache-elastic` | Enable or disable elastic sizing (default off, `LLAMA_ARG_MOE_CACHE_ELASTIC`). |
+| `--moe-cache-min-mib N` | Minimum cache budget, up to the initial budget (default 0 MiB, `LLAMA_ARG_MOE_CACHE_MIN_MIB`). |
+| `--moe-cache-reserve-mib N` | Requested GPU memory headroom (default 768 MiB, `LLAMA_ARG_MOE_CACHE_RESERVE_MIB`). The monitor adjusts the reserve to available memory. |
+
+Headroom is the local GPU memory budget minus this process's local usage. When the local budget fits in the adapter's dedicated memory, growth on Windows also requires enough physical headroom after accounting for the server's evicted memory. The monitor reads resident usage from the `GPU Adapter Memory` and `GPU Process Memory` performance counters. If it cannot read either counter, it logs a warning and suspends growth until both are readable. By default, growth requires 30 seconds of continuous headroom and at least 60 seconds since the last shrink. If the cache shrinks within 2 minutes of growing, the growth wait doubles, up to 10 minutes. The smaller size caps growth for 10 minutes. If releasing the whole cache is still insufficient, the server keeps running at reduced speed. The KV cache and model weights cannot shrink at runtime.
+
+Each resize discards all cached experts. Decode slows briefly as the cache warms up again. During prefill, the resize waits for the current batch (`-b`) to finish. On one 12 GB GPU, rebuilding a roughly 5 GiB cache took about 0.1 seconds. Decode with a cache below 1 GiB could be slower than decode without a cache, which is why `LLAMA_MOE_CACHE_ELASTIC_MIN_USEFUL_MIB` defaults to 1024.
+
+On Windows, the OS can evict an idle server's GPU memory without lowering its budget. The idle server holds off on growing the cache while other programs use that memory. The cache then shrinks in the first few seconds of the next request. With `--sleep-idle-seconds`, a server waking under memory pressure first recreates the full cache, then shrinks it.
+
+Use a physical batch size of at least 64 (`-ub 64` or higher). With a smaller batch, the first decode after releasing the cache can enlarge the GPU compute buffer. Each resize rewrites the trace file when `LLAMA_MOE_CACHE_TRACE` is set and recreates the read threads and buffers when direct I/O is active.
+
+| Environment variable | Effect |
+|---|---|
+| `LLAMA_MOE_CACHE_ELASTIC_PROBE` | Budget source. Defaults to `dxgi` on Windows. For testing, `file:<path>` reads `budget_mib`, `usage_mib`, `shared_mib` and an optional `target_mib` override as one `key=value` per line. The shared value is for diagnostics only. |
+| `LLAMA_MOE_CACHE_ELASTIC_ADAPTER` | Zero-based DXGI adapter index. Set it when multiple GPUs have the same model name. An invalid index logs a warning and disables monitoring. |
+| `LLAMA_MOE_CACHE_ELASTIC_STEP_MIB` | Resize step in MiB (default 256, minimum 16). |
+| `LLAMA_MOE_CACHE_ELASTIC_MIN_USEFUL_MIB` | Smallest useful cache in MiB. When a shrink goes below this size, the server requests the configured minimum (default threshold 1024, minimum 0). |
+| `LLAMA_MOE_CACHE_ELASTIC_GROW_HOLD_S` | Seconds of continuous headroom before growth (default 30, minimum 1). |
+| `LLAMA_MOE_CACHE_ELASTIC_POLL_MS` | Budget polling interval in milliseconds (default 1000, minimum 50). DXGI budget changes can wake the monitor earlier, at most about 10 event-driven reads per second. |

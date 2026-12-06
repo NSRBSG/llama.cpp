@@ -21,6 +21,7 @@
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
+#include "vram-governor.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 #include "base64.hpp"
@@ -1089,6 +1090,7 @@ public:
     }
 
     ~server_context_impl() {
+        vram_gov.reset();
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
@@ -1169,6 +1171,76 @@ private:
 
     int64_t t_last_load_progress_ms = 0;
 
+    std::atomic<uint64_t>                 vram_gov_gen{0};
+    std::unique_ptr<common_vram_governor> vram_gov;
+
+    void init_or_resume_vram_governor(bool is_resume) {
+        if (!params_base.moe_cache_elastic || ctx_tgt == nullptr) {
+            return;
+        }
+        if (params_base.moe_cache_size == 0) {
+            if (!is_resume) {
+                SRV_WRN("%s", "vram: --moe-cache-elastic disabled because --moe-cache-mib is 0\n");
+            }
+            return;
+        }
+
+        // Report the requested budget because the device allocation rounds down to whole expert slots.
+        const size_t cache_cur = llama_moe_cache_get_size(ctx_tgt) > 0 ? params_base.moe_cache_size : 0;
+        if (vram_gov) {
+            vram_gov_gen.fetch_add(1);
+            if (cache_cur > 0) {
+                vram_gov->notify_resized(cache_cur);
+                vram_gov->pause(false);
+                return;
+            }
+        }
+        if (cache_cur == 0) {
+            SRV_WRN("%s", "vram: elastic MoE cache requested, but no active MoE cache was created\n");
+            return;
+        }
+
+        ggml_backend_dev_t dev = nullptr;
+        for (int i = 0; i < llama_model_n_devices(model_tgt); ++i) {
+            auto candidate = llama_model_get_device(model_tgt, i);
+            if (candidate) {
+                const auto type = ggml_backend_dev_type(candidate);
+                if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    dev = candidate;
+                    break;
+                }
+            }
+        }
+        if (!dev) {
+            SRV_WRN("%s", "vram: no GPU found for the elastic MoE cache\n");
+            return;
+        }
+        const char * dev_desc = ggml_backend_dev_description(dev);
+        size_t free_mem = 0, total_mem = 0;
+        ggml_backend_dev_memory(dev, &free_mem, &total_mem);
+
+        common_vram_governor_params gp;
+        gp.cache_max = params_base.moe_cache_size;
+        gp.cache_min = std::min(params_base.moe_cache_min_size, gp.cache_max);
+        gp.reserve   = params_base.moe_cache_reserve_size;
+        std::string probe_spec;
+        common_vram_governor_apply_env(gp, probe_spec);
+        auto probe = common_vram_probe_init(probe_spec, dev_desc ? dev_desc : "", total_mem);
+        if (!probe) {
+            SRV_WRN("%s", "vram: no GPU memory budget probe available, disabling elastic MoE cache\n");
+            return;
+        }
+
+        vram_gov = std::make_unique<common_vram_governor>(gp, std::move(probe), cache_cur, [this](size_t target) {
+            const uint64_t gen = vram_gov_gen.load(); // Queue calls can block while the server enters sleep.
+            server_task t(SERVER_TASK_TYPE_MOE_CACHE_RESIZE);
+            t.id             = queue_tasks.get_new_id();
+            t.moe_cache_size = target;
+            t.moe_cache_gen  = gen;
+            queue_tasks.post(std::move(t), true);
+        });
+    }
+
     void destroy() {
         spec.reset();
         spec_init.reset();
@@ -1193,6 +1265,10 @@ private:
                 // note: for sleeping == false, event is emitted by load_model()
             }
             SRV_INF("%s", "server is entering sleeping state\n");
+            if (vram_gov) {
+                vram_gov_gen.fetch_add(1);
+                vram_gov->pause(true);
+            }
             destroy();
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
@@ -1663,11 +1739,12 @@ private:
         // propagate new defaults back to caller
         params = params_base;
 
-        if (!is_resume) {
-            return init();
+        if (!is_resume && !init()) {
+            return false;
         }
 
-        if (callback_state) {
+        init_or_resume_vram_governor(is_resume);
+        if (is_resume && callback_state) {
             callback_state(SERVER_STATE_READY, {});
         }
 
@@ -3398,6 +3475,26 @@ private:
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
                     queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_MOE_CACHE_RESIZE:
+                {
+                    // A decode in progress may still use the cache buffers.
+                    if (is_yielding) {
+                        return false;
+                    }
+                    if (ctx_tgt == nullptr || task.moe_cache_gen != vram_gov_gen.load()) {
+                        SRV_DBG("discarding MoE cache resize for generation %" PRIu64 "\n", task.moe_cache_gen);
+                        break;
+                    }
+                    const int64_t t0     = ggml_time_us();
+                    const size_t  before = llama_moe_cache_get_size(ctx_tgt);
+                    const size_t  after  = llama_moe_cache_resize(ctx_tgt, task.moe_cache_size);
+                    const double  dt_ms  = (ggml_time_us() - t0) / 1000.0;
+                    SRV_INF("MoE cache resized: %.0f -> %.0f MiB (asked %.0f MiB) in %.1f ms\n",
+                            before / (1024.0 * 1024.0), after / (1024.0 * 1024.0), task.moe_cache_size / (1024.0 * 1024.0), dt_ms);
+                    if (vram_gov) {
+                        vram_gov->notify_resized(after > 0 ? task.moe_cache_size : 0);
+                    }
                 } break;
         }
 
