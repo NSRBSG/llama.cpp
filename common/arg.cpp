@@ -2821,6 +2821,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_CPU_SHARE"));
     add_opt(common_arg(
+        {"--moe-cache-elastic"},
+        {"--no-moe-cache-elastic"},
+        "resize the MoE expert cache to stay within the Windows GPU memory budget (default: disabled)",
+        [](common_params & params, bool value) {
+            params.moe_cache_elastic = value;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_ELASTIC").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--moe-cache-min-mib"}, "N",
+        string_format("minimum elastic MoE cache size in MiB (default: %zu)", params.moe_cache_min_size >> 20),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_min_size = (size_t) value * 1024 * 1024;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_MIN_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--moe-cache-reserve-mib"}, "N",
+        string_format("GPU memory headroom to reserve in MiB with an elastic MoE cache (default: %zu)", params.moe_cache_reserve_size >> 20),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.moe_cache_reserve_size = (size_t) value * 1024 * 1024;
+        }
+    ).set_env("LLAMA_ARG_MOE_CACHE_RESERVE_MIB").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-ncffn", "--n-cpu-ffn"}, "N",
         "keep the dense FFN weights of the first N layers in the CPU\n"
         "(dense models; for MoE expert weights use --n-cpu-moe)",
