@@ -595,6 +595,7 @@ llama_context::llama_context(
 
         if (cparams.moe_cache_size > 0) {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
+            moe_cache_size_req = cparams.moe_cache_size;
         }
 
         sched_reserve();
@@ -4215,6 +4216,55 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
     return ret;
 }
 
+size_t llama_context::moe_cache_bytes() const {
+    if (!moe_cache || model.no_alloc()) {
+        return 0;
+    }
+
+    size_t total = 0;
+    for (const auto & [buft, size] : moe_cache->memory_breakdown()) {
+        // Banks use the device's default buffer type. Slot maps and transfer buffers use host memory.
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+        if (dev && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU && buft == ggml_backend_dev_buffer_type(dev)) {
+            total += size;
+        }
+    }
+    return total;
+}
+
+size_t llama_context::moe_cache_resize(size_t size) {
+    if (cparams.moe_cache_size == 0 || !sched) {
+        return 0;
+    }
+    size = std::min(size, cparams.moe_cache_size);
+    if (size == moe_cache_size_req) {
+        return moe_cache_bytes();
+    }
+
+    // A pending prefill or a reusable graph can still reference the old banks.
+    synchronize();
+    ggml_backend_sched_reset(sched.get());
+    for (auto & res : gf_res_prev) {
+        res->reset();
+    }
+    gf_res_prev_active = nullptr;
+    gf_res_reserve->reset();
+    copy_experts.reset();
+
+    // Release the old banks first so a resize only needs one cache's worth of VRAM.
+    moe_cache.reset();
+    moe_cache_size_req = 0;
+    if (size > 0) {
+        try {
+            moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, size, cparams.moe_cache_cpu_share);
+            moe_cache_size_req = size;
+        } catch (const std::exception & e) {
+            LLAMA_LOG_WARN("%s: failed to rebuild MoE cache (%zu bytes): %s\n", __func__, size, e.what());
+        }
+    }
+    return moe_cache_bytes();
+}
+
 //
 // training
 //
@@ -5233,4 +5283,12 @@ llama_memory_breakdown llama_get_memory_breakdown(const struct llama_context * c
 
 llama_context * llama_get_ctx_other(struct llama_context * ctx) {
     return ctx->get_cparams().ctx_other;
+}
+
+size_t llama_moe_cache_get_size(const struct llama_context * ctx) {
+    return ctx ? ctx->moe_cache_bytes() : 0;
+}
+
+size_t llama_moe_cache_resize(struct llama_context * ctx, size_t size) {
+    return ctx ? ctx->moe_cache_resize(size) : 0;
 }

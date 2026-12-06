@@ -125,6 +125,18 @@ LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llam
 // Useful for testing purposes.
 LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
+// Call both functions only on the thread that runs decode.
+// Both return the current device allocation for the MoE cache in bytes.
+// Resize requests are capped at the context's initial cache budget.
+// A context created with a zero cache budget ignores resize requests and returns 0.
+LLAMA_API size_t llama_moe_cache_get_size(const struct llama_context * ctx);
+
+// Request 0 to release the cache.
+// A request matching the current cache budget does nothing.
+// A failed rebuild leaves the cache released and returns 0.
+// The next decode after a resize may reallocate compute buffers, including device buffers for small ubatches.
+LLAMA_API size_t llama_moe_cache_resize(struct llama_context * ctx, size_t size);
+
 // span id of an entry, 0 (default) = no span
 // a span is one run of entries in one sequence, a batch with spans must fit in one ubatch
 // with mean, cls or last pooling, each span is pooled instead of each sequence

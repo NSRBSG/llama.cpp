@@ -214,6 +214,9 @@ struct llama_context {
 
     llama_memory_breakdown memory_breakdown() const;
 
+    size_t moe_cache_bytes() const;
+    size_t moe_cache_resize(size_t size);
+
     //
     // training
     //
@@ -349,6 +352,7 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+    size_t moe_cache_size_req = 0;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
