@@ -952,6 +952,81 @@ static void test_dry_sequence_breakers(testing & t) {
     }
 }
 
+static void test_reasoning_sampling(testing & t) {
+    common_params params_base;
+    const auto eval = [&](const json & data) {
+        return server_schema::eval_llama_cmpl_schema(nullptr, params_base, {}, data);
+    };
+    const json values = {
+        {"reasoning_temperature", 0.0f}, {"reasoning_top_k", 24}, {"reasoning_top_p", 0.75f},
+        {"reasoning_min_p", 0.125f}, {"reasoning_presence_penalty", -3.0f},
+    };
+    const auto absent = eval(json::object());
+    t.assert_true("absent by default", !absent.sampling.has_reasoning_sampling());
+    t.assert_true("no temperature alias", !eval({{"reasoning_temp", 1.0f}}).sampling.has_reasoning_sampling());
+
+    json nulls = json::object();
+    for (const auto & item : values.items()) {
+        nulls[item.key()] = nullptr;
+        for (const json & invalid : {json("bad"), json(true)}) {
+            bool thrown = false;
+            try {
+                eval({{item.key(), invalid}});
+            } catch (const std::invalid_argument &) {
+                thrown = true;
+            }
+            t.assert_true(item.key() + " rejects " + invalid.dump(), thrown);
+        }
+    }
+    t.assert_true("null keeps empty defaults", !eval(nulls).sampling.has_reasoning_sampling());
+
+    params_base.sampling.reasoning_temp = 0.9f;
+    const auto inherited = eval(json::object());
+    t.assert_true("omitted temperature keeps default", inherited.sampling.reasoning_temp == 0.9f);
+    t.assert_true("null temperature keeps default", eval(nulls).sampling.reasoning_temp == 0.9f);
+
+    params_base.sampling.reasoning_top_k = 32;
+    const auto changed_temp = eval({{"reasoning_temperature", 0.5f}}).sampling;
+    t.assert_true("request overrides temperature", changed_temp.reasoning_temp == 0.5f);
+    t.assert_true("omitted top_k keeps its server default", changed_temp.reasoning_top_k == 32);
+
+    const auto requested = eval(values);
+    t.assert_true("zero overrides default temperature", requested.sampling.reasoning_temp == 0.0f);
+    t.assert_true("top_k parsed", requested.sampling.reasoning_top_k == 24);
+    t.assert_true("top_p parsed", requested.sampling.reasoning_top_p == 0.75f);
+    t.assert_true("min_p parsed", requested.sampling.reasoning_min_p == 0.125f);
+    t.assert_true("presence penalty is unrestricted", requested.sampling.reasoning_penalty_present == -3.0f);
+
+    const auto low = eval({
+        {"reasoning_temperature", -1}, {"reasoning_top_k", -3},
+        {"reasoning_top_p", -0.5}, {"reasoning_min_p", -1},
+    }).sampling;
+    t.assert_true("temperature lower limit", low.reasoning_temp == 0.0f);
+    t.assert_true("top_k lower limit", low.reasoning_top_k == 0);
+    t.assert_true("top_p lower limit", low.reasoning_top_p == 0.0f);
+    t.assert_true("min_p lower limit", low.reasoning_min_p == 0.0f);
+    const auto high = eval({
+        {"reasoning_top_k", INT32_MAX + 1LL}, {"reasoning_top_p", 1.5}, {"reasoning_min_p", 1.5},
+    }).sampling;
+    t.assert_true("top_k upper limit", high.reasoning_top_k == INT32_MAX);
+    t.assert_true("top_p upper limit", high.reasoning_top_p == 1.0f);
+    t.assert_true("min_p upper limit", high.reasoning_min_p == 1.0f);
+
+    for (bool only_metrics : {false, true}) {
+        const auto empty = absent.to_json(only_metrics);
+        const auto partial = inherited.to_json(only_metrics);
+        const auto full = requested.to_json(only_metrics);
+        const std::string label = only_metrics ? "metrics " : "full settings ";
+        t.assert_true(label + "serializes top_k as an integer", full.at("reasoning_top_k").is_number_integer());
+        for (const auto & item : values.items()) {
+            const auto & key = item.key();
+            t.assert_true(label + "omits " + key, !empty.contains(key));
+            t.assert_true(label + "includes only configured keys: " + key, partial.contains(key) == (key == "reasoning_temperature"));
+            t.assert_true(label + "serializes " + key, full.contains(key) && full.at(key) == item.value());
+        }
+    }
+}
+
 static void test_stop_strings(testing & t) {
     common_params params_base;
 
@@ -1115,6 +1190,7 @@ int main(int argc, char ** argv) {
     t.test("decision_media_order", test_decision_media_order);
     t.test("glob_match",      test_glob_match);
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
+    t.test("reasoning_sampling", test_reasoning_sampling);
     t.test("stop_strings",    test_stop_strings);
     t.test("speech_convert",  test_speech_convert);
     t.test("pcm_f32_to_s16",  test_pcm_f32_to_s16);

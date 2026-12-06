@@ -2104,6 +2104,45 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_sampling().set_env("LLAMA_ARG_PRESENCE_PENALTY"));
     add_opt(common_arg(
+        {"--reasoning-temp", "--reasoning-temperature"}, "N",
+        "temperature during reasoning (default: same as --temp)",
+        [](common_params & params, const std::string & value) {
+            params.sampling.reasoning_temp = std::max(std::stof(value), 0.0f);
+        }
+    ).set_sampling().set_env("LLAMA_ARG_REASONING_TEMPERATURE"));
+    add_opt(common_arg(
+        {"--reasoning-top-k"}, "N",
+        "top-k during reasoning (default: same as --top-k)",
+        [](common_params & params, int value) {
+            params.sampling.reasoning_top_k = value;
+        }
+    ).set_sampling().set_env("LLAMA_ARG_REASONING_TOP_K"));
+    add_opt(common_arg(
+        {"--reasoning-top-p"}, "N",
+        "top-p during reasoning (default: same as --top-p)",
+        [](common_params & params, const std::string & value) {
+            params.sampling.reasoning_top_p = std::stof(value);
+        }
+    ).set_sampling().set_env("LLAMA_ARG_REASONING_TOP_P"));
+    add_opt(common_arg(
+        {"--reasoning-min-p"}, "N",
+        "min-p during reasoning (default: same as --min-p)",
+        [](common_params & params, const std::string & value) {
+            params.sampling.reasoning_min_p = std::stof(value);
+        }
+    ).set_sampling().set_env("LLAMA_ARG_REASONING_MIN_P"));
+    add_opt(common_arg(
+        {"--reasoning-presence-penalty"}, "N",
+        "presence penalty during reasoning (default: same as --presence-penalty)",
+        [](common_params & params, const std::string & value) {
+            const float penalty_present = std::stof(value);
+            if (!std::isfinite(penalty_present)) {
+                throw std::runtime_error("error: reasoning-presence-penalty must be finite\n");
+            }
+            params.sampling.reasoning_penalty_present = penalty_present;
+        }
+    ).set_sampling().set_env("LLAMA_ARG_REASONING_PRESENCE_PENALTY"));
+    add_opt(common_arg(
         {"--frequency-penalty"}, "N",
         string_format("repeat alpha frequency penalty (default: %.2f, 0.0 = disabled)", (double)params.sampling.penalty_freq),
         [](common_params & params, const std::string & value) {
