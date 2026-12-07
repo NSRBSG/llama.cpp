@@ -55,3 +55,21 @@ The cache also keeps experts in the part of the GPU compute buffer that only lar
 | `LLAMA_MOE_CACHE_ELASTIC_MIN_USEFUL_MIB` | Smallest useful cache in MiB. When a shrink goes below this size, the server requests the configured minimum (default threshold 1024, minimum 0). |
 | `LLAMA_MOE_CACHE_ELASTIC_GROW_HOLD_S` | Seconds of continuous headroom before growth (default 30, minimum 1). |
 | `LLAMA_MOE_CACHE_ELASTIC_POLL_MS` | Budget polling interval in milliseconds (default 1000, minimum 50). DXGI budget changes can wake the monitor earlier, at most about 10 event-driven reads per second. |
+
+## Expert skipping (experimental)
+
+`LLAMA_MOE_SKIP_TAU=F` skips, for each token, the selected experts that are not in the cache and whose router weight is at most the share `F` of the sum of the weights of the token. The weights of the other experts of the token are scaled so that the sum stays the same. It is off by default (unset or 0). `F` is limited to `0.99 / n_expert_used`, so the expert with the largest weight always stays.
+
+**The output is not the exact output of the model.** The effect on quality is not measured.
+
+An expert that is already in the cache is not skipped: it costs no upload and no CPU work, and at a batch of 1 token the expert matmuls on the device are not the bottleneck. So skipping only removes cache misses, and it helps the most with a small cache.
+
+For this reason the share is scaled by the part of the cache that was given back: the share in use is `F * (1 - size / --moe-cache-mib)`. At the full size of the cache nothing is skipped and the output is exact. Skipping starts when the cache shrinks (`--moe-cache-elastic`, or `llama_moe_cache_resize()`), and a cache with a fixed size never skips.
+
+`LLAMA_MOE_SKIP_ALWAYS=1` uses the share `F` at any size of the cache, so a cache with a fixed size also skips. With a large cache there are few misses to remove, and the read of the router weights can cost more than the removed misses (about 3% slower decode in one measurement with a cache of 5 GiB). An expert that is skipped is not uploaded, so it stays out of the cache while its weight stays low.
+
+Only the layers that read their experts from the MoE cache skip (batches of up to 32 tokens, so decode). There a skipped expert is not uploaded and not computed, on the device or on the CPU. Large batches (prompt processing) and layers without the cache are computed exactly. The statistics of the MoE cache, logged when the context is freed, show the share of skipped experts.
+
+For tests, `LLAMA_MOE_SKIP_GRAPH=1` uses the share `F` at any cache size, also changes the router weights in the graphs that do not read the cache (all experts are still computed) and also skips the experts that are in the cache, so that `test-llama-archs` can compare the cache to a reference.
+
+Skipping stays off for a layer with expert biases, a norm after the experts, LoRA adapters or scale tensors on its experts, when the router weights apply before the experts, and for the architectures that rescale the input of the down projection (Mistral 4, Mellum, Flint, Laguna).

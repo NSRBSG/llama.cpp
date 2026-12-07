@@ -210,9 +210,10 @@ struct moe_cache_lru {
     // give a slot to each expert selected by ids (n_tokens tokens) in layer il
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
+    // with skip, the id -1 is a skipped expert and gets no slot
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
-    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
+    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, bool skip, F && n_cpu,
             std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
         fills.clear();
         cpu.clear();
@@ -224,6 +225,9 @@ struct moe_cache_lru {
         }
         uniq.clear();
         for (size_t i = 0; i < n_ids; ++i) {
+            if (skip && ids[i] == -1) {
+                continue;
+            }
             GGML_ASSERT(ids[i] >= 0 && ids[i] < n_expert);
             if (seen[ids[i]] != seen_gen) {
                 seen[ids[i]] = seen_gen;
@@ -749,6 +753,10 @@ struct llama_moe_cache::impl {
 
         borrowed borrow;
         int64_t  n_fill = 0; // times the borrowed banks were filled
+
+        // expert skipping: pinned host memory for the router weights of a lookup, so that their read does not wait for the device
+        ggml_backend_buffer_ptr skip_buf;
+        bool skip_buf_tried = false;
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -773,6 +781,8 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         int32_t n_used = 0;                 // experts selected per token by the graph, set by build_lookup
+        std::vector<int32_t> skip_slots_sent; // expert skipping: the slot map and the router weights sent by the last copy that skipped experts
+        std::vector<float>   skip_w_sent;
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
         std::vector<std::array<std::vector<float>, LLAMA_MOE_CACHE_SCALE_COUNT>> scales;
     };
@@ -789,6 +799,8 @@ struct llama_moe_cache::impl {
         size_t misses = 0;
         size_t cpu    = 0; // misses computed on the CPU
         size_t bytes  = 0;
+        size_t skip   = 0; // expert skipping: ids with a router weight set to zero, not in hits or misses if no token of the ubatch keeps the expert
+        size_t sel    = 0; // ids of the ubatches with expert skipping
     };
 
     static constexpr int64_t max_batch = 32;
@@ -806,6 +818,9 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
     std::vector<int32_t> ids;
+    std::vector<int32_t> skipped;     // expert skipping: the experts that no token of the ubatch keeps
+    std::vector<uint8_t> skip_mask;   // the ids whose router weight became zero
+    std::vector<float>   skip_w_host; // router weights of the ids, for a device without pinned host memory
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
 
@@ -854,6 +869,46 @@ struct llama_moe_cache::impl {
     uint32_t borrow_n_tokens = 0; // the graphs of ubatches up to this size keep the banks
     const borrow_input * borrow_build = nullptr; // the banks of the graph being built
     bool borrow_warned = false; // the banks moved between small ubatches
+
+    // expert skipping: the lookups of a graph whose copy changes the router weights, see build_lookup
+    struct skip_input : public llm_graph_input_i {
+        struct node {
+            const ggml_tensor * lookup;
+            ggml_tensor *       weights;
+            float               tau;
+            bool                cached; // also skip the experts that are in the cache
+        };
+
+        skip_input(impl & cache, float scale) : cache(cache), scale(scale) {}
+
+        // the cache lives longer than the graphs, see llama_context::moe_cache_resize
+        ~skip_input() override {
+            if (cache.skip_build == this) {
+                cache.skip_build = nullptr;
+            }
+            if (cache.skip_active == this) {
+                cache.skip_active = nullptr;
+            }
+        }
+
+        // copy() reads the nodes of the graph that is computed
+        void set_input(const llama_ubatch * ubatch) override {
+            GGML_UNUSED(ubatch);
+            cache.skip_active = this;
+        }
+
+        // the share of the nodes follows the size of the cache
+        bool can_reuse(const llm_graph_params & params) override {
+            return params.cparams.moe_skip_scale == scale;
+        }
+
+        impl & cache;
+        const float scale;
+        std::vector<node> nodes;
+    };
+
+    skip_input       * skip_build  = nullptr; // the nodes of the graph being built
+    const skip_input * skip_active = nullptr; // the nodes of the graph being computed
 
     int32_t n_layer_main = 0; // without the nextn layers
 
@@ -1446,12 +1501,46 @@ struct llama_moe_cache::impl {
         const int64_t n_tokens = ggml_nelements(sel)/n_used;
 
         ids.resize(ggml_nelements(sel));
+
+        // expert skipping: the router weights of this lookup in the graph that is computed, read with the ids
+        // no skipping if they are not on this device, or not computed before this split
+        const skip_input::node * skip = nullptr;
+        for (size_t i = 0; skip_active != nullptr && i < skip_active->nodes.size() && skip == nullptr; ++i) {
+            if (skip_active->nodes[i].lookup == lookup) {
+                skip = &skip_active->nodes[i];
+            }
+        }
+        if (skip != nullptr && (skip->weights->buffer == nullptr || ggml_backend_buffer_get_type(skip->weights->buffer) != devices[g.id].buft)) {
+            skip = nullptr;
+        }
+        for (int i = 0; i < n_nodes && skip != nullptr; ++i) {
+            const ggml_tensor * node = ggml_graph_node(graph, i);
+            if (node == skip->weights || node == skip->weights->view_src) {
+                skip = nullptr;
+            }
+        }
+        // to pinned memory if there is some: this read returns at once and is queued before the ids, then the read of the ids waits for both
+        float * skip_w      = nullptr;
+        bool    skip_pinned = false;
+        if (skip != nullptr) {
+            GGML_ASSERT(ggml_nbytes(skip->weights) == ids.size()*sizeof(float));
+            skip_w      = ids.size() <= skip_buf_size ? get_skip_buf(devices[g.id]) : nullptr;
+            skip_pinned = skip_w != nullptr;
+            if (!skip_pinned) {
+                skip_w_host.resize(ids.size());
+                skip_w = skip_w_host.data();
+            }
+            ggml_backend_tensor_get_async(backend, skip->weights, skip_w, 0, ggml_nbytes(skip->weights));
+        }
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
 
         if (trace != nullptr) {
             write_trace(il, n_used);
         }
+
+        skipped.clear();
+        const size_t n_skip = skip != nullptr ? skip_experts(skip_w, *skip, g.lru, il, n_tokens, n_used) : 0;
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
         const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
@@ -1461,7 +1550,7 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(il, ids.data(), ids.size(), n_tokens, n_used, n_zero, !skipped.empty(), n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -1516,11 +1605,119 @@ struct llama_moe_cache::impl {
         st.misses += fills.size() + cpu.size();
         st.cpu    += cpu.size();
         st.bytes  += bytes;
+        if (skip != nullptr) {
+            st.skip += n_skip;
+            st.sel  += ids.size();
+        }
 
         // the next copy synchronizes the backend before it changes the slot map again
-        ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+        const void * slot_map = l.slot_map->data;
+        if (!skipped.empty()) {
+            // the device does not compute an expert with the slot -1
+            const int32_t * slots = (const int32_t *) l.slot_map->data;
+            l.skip_slots_sent.assign(slots, slots + l.slot_map->ne[1]);
+            for (int32_t e : skipped) {
+                l.skip_slots_sent[e] = -1;
+            }
+            slot_map = l.skip_slots_sent.data();
+        }
+        if (n_skip > 0) {
+            // the pinned memory is not changed before this write: the next read of the weights is queued after it
+            const float * src = skip_w;
+            if (!skip_pinned) {
+                l.skip_w_sent.assign(skip_w, skip_w + ids.size());
+                src = l.skip_w_sent.data();
+            }
+            ggml_backend_tensor_set_async(backend, skip->weights, src, 0, ggml_nbytes(skip->weights));
+        }
+        ggml_backend_tensor_set_async(backend, dst, slot_map, 0, ggml_nbytes(l.slot_map));
 
         return true;
+    }
+
+    // expert skipping: floats in the pinned host memory of a device, for the router weights of one lookup
+    static constexpr size_t skip_buf_size = 1024;
+
+    float * get_skip_buf(device & d) const {
+        if (!d.skip_buf_tried) {
+            d.skip_buf_tried = true;
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(d.backend));
+            d.skip_buf.reset(buft ? ggml_backend_buft_alloc_buffer(buft, skip_buf_size*sizeof(float)) : nullptr);
+        }
+        return d.skip_buf ? (float *) ggml_backend_buffer_get_base(d.skip_buf.get()) : nullptr;
+    }
+
+    // expert skipping: applies the rule of llama_moe_cache_layer to skip_w, the router weights of the ids
+    // an expert that no token keeps gets the id -1 and is added to skipped, returns the number of weights that became zero
+    size_t skip_experts(float * skip_w, const skip_input::node & skip, const moe_cache_lru & lru, int32_t il, int64_t n_tokens, int32_t n_used) {
+        const int32_t * slots = lru.slot_map[il];
+
+        skip_mask.assign(ids.size(), 0);
+        size_t n_skip = 0;
+        for (int64_t it = 0; it < n_tokens; ++it) {
+            float         * w    = skip_w + it*n_used;
+            const int32_t * id   = ids.data() + it*n_used;
+            uint8_t       * mask = skip_mask.data() + it*n_used;
+
+            float sum = 0.0f;
+            for (int32_t k = 0; k < n_used; ++k) {
+                GGML_ASSERT(id[k] >= 0 && id[k] < lru.n_expert);
+                sum += w[k];
+            }
+            const float thold = skip.tau*sum;
+
+            int32_t n_low = 0;
+            float   kept  = 0.0f;
+            for (int32_t k = 0; k < n_used; ++k) {
+                mask[k] = !(w[k] - thold > 0.0f) && (skip.cached || slots[id[k]] >= lru.n_slots);
+                if (mask[k]) {
+                    n_low++;
+                } else {
+                    kept += w[k];
+                }
+            }
+            // kept is zero only for weights that are not valid, they stay as they are
+            if (n_low == 0 || !(kept > 0.0f)) {
+                std::fill(mask, mask + n_used, 0);
+                continue;
+            }
+            const float scale = sum/kept;
+            for (int32_t k = 0; k < n_used; ++k) {
+                w[k] = mask[k] ? 0.0f : w[k]*scale;
+            }
+            n_skip += n_low;
+        }
+        if (n_skip == 0) {
+            return 0;
+        }
+
+        // the other tokens of the ubatch can keep an expert, then all tokens compute it
+        const size_t n_ids = ids.size();
+        for (size_t i = 0; i < n_ids; ++i) {
+            if (!skip_mask[i]) {
+                continue;
+            }
+            const int32_t e = ids[i];
+            bool keep = false;
+            for (size_t j = 0; j < n_ids && !keep; ++j) {
+                keep = ids[j] == e && !skip_mask[j];
+            }
+            if (!keep) {
+                ids[i] = -1;
+                if (std::find(skipped.begin(), skipped.end(), e) == skipped.end()) {
+                    skipped.push_back(e);
+                }
+            }
+        }
+        return n_skip;
+    }
+
+    // expert skipping: called for each new graph, before its lookups are built
+    void build_skip(const llm_graph_context & g) {
+        skip_build = nullptr;
+        if (g.cparams.moe_skip_tau > 0.0f) {
+            skip_build = static_cast<skip_input *>(g.res->add_input(std::make_unique<skip_input>(*this, g.cparams.moe_skip_scale)));
+        }
     }
 
     // the devices that cache layers, if their compute buffer has no size limit
@@ -1797,6 +1994,9 @@ struct llama_moe_cache::impl {
             }
             LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
                 name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
+            if (st.skip > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: %s: skipped = %zu of %zu selected experts (%.2f%%)\n", name, st.skip, st.sel, 100.0*st.skip/st.sel);
+            }
         };
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
@@ -1882,7 +2082,14 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     ggml_backend_sched_set_tensor_backend(g.sched, slots, pimpl->backend(il));
     g.cb(slots, "ffn_moe_slots", il);
 
+    GGML_ASSERT(layer.skip_weights == nullptr ||
+        (layer.skip_weights->type == GGML_TYPE_F32 && ggml_is_contiguous(layer.skip_weights) && ggml_nelements(layer.skip_weights) == ggml_nelements(selected_experts)));
+
     pimpl->layers[il].n_used = (int32_t) selected_experts->ne[0];
+    if (layer.skip_weights != nullptr) {
+        GGML_ASSERT(pimpl->skip_build != nullptr);
+        pimpl->skip_build->nodes.push_back({ slots, layer.skip_weights, layer.skip_tau, layer.skip_cached });
+    }
 
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
     ggml_build_forward_expand(g.gf, slots);
@@ -1956,6 +2163,10 @@ void llama_moe_cache::borrow_invalidate() {
     for (auto & d : pimpl->devices) {
         d.borrow.buf = nullptr;
     }
+}
+
+void llama_moe_cache::build_skip(const llm_graph_context & g) const {
+    pimpl->build_skip(g);
 }
 
 void llama_moe_cache::build_borrow(const llm_graph_context & g, bool decoder) const {

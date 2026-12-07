@@ -58,6 +58,10 @@ struct llama_cparams {
 
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
+    float  moe_skip_tau;    // expert skipping: skip the experts of a token with a router weight of at most this share of the sum of its weights, 0 for none
+    float  moe_skip_scale;  // scales moe_skip_tau by the share of the MoE cache that was given back: 0 at its full size (few misses to skip)
+    bool   moe_skip_always; // moe_skip_scale stays 1: use moe_skip_tau at any size of the MoE cache
+    bool   moe_skip_graph;  // test only: also change the router weights in the graphs that do not read the MoE cache, with the full moe_skip_tau
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer
     bool embeddings_layer_inp_dev; // write enabled layer inputs to a device buffer instead of host

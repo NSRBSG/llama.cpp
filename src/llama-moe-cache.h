@@ -18,6 +18,14 @@ struct llama_moe_cache_layer {
     ggml_tensor * down_exps;
     ggml_tensor * gate_up_exps;
     bool          weight_before_ffn; // the router weights scale the expert input
+
+    // expert skipping: the copy callback changes these router weights [1, n_expert_used, n_tokens] on the device, nullptr for none
+    // a weight of at most the share skip_tau of the sum of the weights of its token becomes zero and its expert is not computed,
+    // if the expert is not in the cache (a cached expert costs nothing) or with skip_cached
+    // the other weights of the token are scaled so that the sum stays the same
+    ggml_tensor * skip_weights = nullptr;
+    float         skip_tau     = 0.0f;
+    bool          skip_cached  = false;
 };
 
 // the lookup of the selected experts of a layer in the MoE cache, see llama_moe_cache::build_lookup
@@ -101,6 +109,9 @@ public:
 
     // add the banks to the graph of a small ubatch (decoder: not an encoder graph)
     void build_borrow(const llm_graph_context & g, bool decoder) const;
+
+    // expert skipping: call for each new graph, before its lookups are built
+    void build_skip(const llm_graph_context & g) const;
 
     llama_moe_cache_borrow_info borrow_info(ggml_backend_dev_t dev) const;
 

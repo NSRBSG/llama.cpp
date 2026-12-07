@@ -1813,6 +1813,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
         // the MoE cache banks in the compute buffer must be the first tensors of the graph
         if (moe_cache) {
             moe_cache->build_borrow(*this, params.gtype != LLM_GRAPH_TYPE_ENCODER);
+            moe_cache->build_skip(*this);
         }
     }
 
@@ -2605,12 +2606,41 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
     }
 
+    // expert skipping, off by default (the rule is at llama_moe_cache_layer): only the layers that read the MoE cache skip, so large batches are exact
+    // the share is below 1/n_expert_used, so the largest weight of a token stays
+    // moe_skip_scale is 0 at the full size of the MoE cache, unless the share is used at any size
+    float skip_tau = 0.0f;
+    if (cparams.moe_skip_tau > 0.0f && n_expert_used > 1 && n_tokens > 0 && !weight_before_ffn && !cparams.moe_random_routing &&
+            !up_exps_b && !gate_exps_b && !down_exps_b && !gate_up_exps_b && !post_exp_norm && loras->empty() && !llm_arch_mmid_down_bf16(arch)) {
+        skip_tau = std::min(cparams.moe_skip_tau, 0.99f/n_expert_used)*(cparams.moe_skip_graph ? 1.0f : cparams.moe_skip_scale);
+        // a skipped expert has no slot in the MoE cache to read its scales from
+        for (ggml_tensor * w : { up_exps, gate_exps, down_exps, gate_up_exps }) {
+            if (w != nullptr && (get_weight_scale(w) || get_input_scale(w))) {
+                skip_tau = 0.0f;
+            }
+        }
+    }
+
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
+    // with expert skipping, the copy callback of the lookup changes the weights and does not compute the skipped experts
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
-        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+        moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn,
+            skip_tau > 0.0f ? weights : nullptr, skip_tau, cparams.moe_skip_graph }, selected_experts);
+
+    // test only: without the lookup, the graph changes the weights in the same way (the experts are all computed),
+    // so that the output of the MoE cache can be compared to the output of a graph without it
+    if (skip_tau > 0.0f && cache.slots == nullptr && cparams.moe_skip_graph) {
+        ggml_tensor * w    = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
+        ggml_tensor * sum  = ggml_sum_rows(ctx0, w); // [1, n_tokens]
+        ggml_tensor * keep = ggml_step(ctx0, ggml_sub(ctx0, w, ggml_scale(ctx0, sum, skip_tau)));
+        w = ggml_mul(ctx0, w, keep);
+        w = ggml_mul(ctx0, w, ggml_div(ctx0, sum, ggml_sum_rows(ctx0, w)));
+        weights = ggml_reshape_3d(ctx0, w, 1, n_expert_used, n_tokens);
+        cb(weights, "ffn_moe_weights_skip", il);
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 

@@ -210,6 +210,40 @@ static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32
     return ret;
 }
 
+// sets the environment of expert skipping while it lives: a context reads it when it is created
+// with graph (LLAMA_MOE_SKIP_GRAPH), the graphs without the MoE cache change the router weights as the cache does
+struct moe_skip_env {
+    const bool active;
+
+    moe_skip_env(float tau, bool graph) : active(tau > 0.0f) {
+        if (active) {
+            set("LLAMA_MOE_SKIP_TAU", std::to_string(tau).c_str());
+            set("LLAMA_MOE_SKIP_GRAPH", graph ? "1" : "");
+            set("LLAMA_MOE_SKIP_ALWAYS", "");
+        }
+    }
+
+    ~moe_skip_env() {
+        if (active) {
+            set("LLAMA_MOE_SKIP_TAU", "");
+            set("LLAMA_MOE_SKIP_GRAPH", "");
+        }
+    }
+
+    // an empty value removes the variable
+    static void set(const char * name, const char * value) {
+#ifdef _WIN32
+        _putenv_s(name, value);
+#else
+        if (*value != '\0') {
+            setenv(name, value, 1);
+        } else {
+            unsetenv(name);
+        }
+#endif
+    }
+};
+
 // MoE archs that are also tested with the experts in host memory
 static bool host_experts_test(const llm_arch arch) {
     switch (arch) {
@@ -1544,6 +1578,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
         size_t                          moe_cache_size;
         bool                            moe_cache_resize = false;
         uint32_t                        moe_cache_borrow; // n_ubatch of a MoE cache that borrows the compute buffer (see get_logits_chunked), 0 for none
+        float                           moe_skip_tau = 0.0f; // the MoE cache skips the experts below this share of the router weights, 0 for none
+        bool                            moe_skip_graph = true; // the CPU reference skips the same experts in its graph, else the share follows the size of the cache
         std::vector<float>              tensor_split;     // by free memory if empty
 
         device_config(std::vector<ggml_backend_dev_t> devs, std::string name, llama_split_mode split_mode, bool host_experts = false, size_t moe_cache_size = 0,
@@ -1600,6 +1636,16 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // the cache also borrows the compute buffer of the large ubatches while only small ones run
                 dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, borrow", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024, 64);
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                // the cache skips the second expert of a token unless the two weights are almost the same (the share is limited to 0.495 for 2 experts)
+                // the CPU reference changes the router weights in its graph
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, skip", LLAMA_SPLIT_MODE_LAYER, true, 1536*1024);
+                dev_configs.back().moe_skip_tau = 1.0f;
+                max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
+                // without the test switch the share follows the size of the cache: the full size is exact, also after a decode with a sixteenth of it
+                dev_configs.emplace_back(std::vector<ggml_backend_dev_t>{devices_meta[0]}, "MoE cache, skip, scaled", LLAMA_SPLIT_MODE_LAYER, true, 16*1536*1024);
+                dev_configs.back().moe_skip_tau   = 1.0f;
+                dev_configs.back().moe_skip_graph = false;
                 max_device_label_length = std::max(max_device_label_length, dev_configs.back().label.length());
                 // each GPU caches the layers assigned to it
                 if (devices_meta.size() > 1) {
@@ -1667,6 +1713,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
             // the borrow needs 2 MoE layers per GPU, one of them stays in the MoE cache
             gguf_context_ptr gguf_ctx_borrow;
             std::vector<float> logits_cpu_borrow;
+            std::vector<float> logits_cpu_skip;
             for (device_config & dc : dev_configs) {
                 if (dc.host_experts && (!moe || !host_experts_test(arch))) {
                     continue;
@@ -1699,8 +1746,15 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         auto model_and_ctx_ref = get_model_and_ctx(gguf_ctx_borrow.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
                         logits_cpu_borrow = get_logits(model_and_ctx_ref.first.get(), model_and_ctx_ref.second.get(), tokens, encode);
                     }
+                    // the contexts of this config are created with expert skipping
+                    const moe_skip_env skip_env(dc.moe_skip_tau, dc.moe_skip_graph);
+                    const bool skip_graph = dc.moe_skip_tau > 0.0f && dc.moe_skip_graph;
+                    if (skip_graph && logits_cpu_skip.empty()) {
+                        auto model_and_ctx_ref = get_model_and_ctx(gguf_ctx.get(), nullptr, seed, stdev, {}, LLAMA_SPLIT_MODE_LAYER, encode);
+                        logits_cpu_skip = get_logits(model_and_ctx_ref.first.get(), model_and_ctx_ref.second.get(), tokens, encode);
+                    }
                     gguf_context * gguf_dev = dc.moe_cache_borrow ? gguf_ctx_borrow.get() : gguf_ctx.get();
-                    const std::vector<float> & logits_ref = dc.moe_cache_borrow ? logits_cpu_borrow : logits_cpu;
+                    const std::vector<float> & logits_ref = dc.moe_cache_borrow ? logits_cpu_borrow : skip_graph ? logits_cpu_skip : logits_cpu;
                     if (dc.split_mode != LLAMA_SPLIT_MODE_TENSOR || llama_arch_supports_sm_tensor(arch)) {
                         test_executed = true;
                         model_and_ctx_dev = get_model_and_ctx(gguf_dev, nullptr, seed, stdev, dc.devs, dc.split_mode, encode, overrides, dc.moe_cache_size, dc.moe_cache_borrow, dc.tensor_split);
@@ -1716,6 +1770,30 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if (nmse_val > nmse_max) {
                             test_ok = false;
                             status_nmse = "\033[1;31mFAIL\033[0m";
+                        }
+                        // the logits must differ from the reference without skipping, else no expert was skipped
+                        if (skip_graph && test_ok && !(nmse(logits_cpu, logits_dev) > nmse_max)) {
+                            test_ok = false;
+                            status_nmse = "\033[1;31mFAIL\033[0m (no skip)";
+                        }
+                        // the share follows the size of the cache: decode with a small cache, then the full size is exact again
+                        // the small cache has no reference (the experts it skips depend on what it holds), so only check that its logits are finite
+                        if (dc.moe_skip_tau > 0.0f && !dc.moe_skip_graph && test_ok) {
+                            llama_context * lctx_skip = model_and_ctx_dev.second.get();
+                            auto decode_at = [&](size_t size) {
+                                llama_memory_clear(llama_get_memory(lctx_skip), true);
+                                GGML_ASSERT(llama_moe_cache_resize(lctx_skip, size) > 0);
+                                return get_logits(model_and_ctx_dev.first.get(), lctx_skip, tokens, encode);
+                            };
+                            const double nmse_small = nmse(logits_cpu, decode_at(dc.moe_cache_size/16));
+                            const double nmse_full  = nmse(logits_cpu, decode_at(dc.moe_cache_size));
+                            if (!std::isfinite(nmse_small)) {
+                                test_ok = false;
+                                status_nmse = "\033[1;31mFAIL\033[0m (small size)";
+                            } else if (!(nmse_full <= nmse_max)) {
+                                test_ok = false;
+                                status_nmse = "\033[1;31mFAIL\033[0m (full size)";
+                            }
                         }
                         // the logits would also match without the borrow, so check that each device borrows and fills the banks only after a large ubatch
                         if (dc.moe_cache_borrow) {

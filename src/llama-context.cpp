@@ -391,6 +391,24 @@ llama_context::llama_context(
         }
     }
 
+    {
+        const char * LLAMA_MOE_SKIP_TAU    = getenv("LLAMA_MOE_SKIP_TAU");
+        const char * LLAMA_MOE_SKIP_ALWAYS = getenv("LLAMA_MOE_SKIP_ALWAYS");
+        const char * LLAMA_MOE_SKIP_GRAPH  = getenv("LLAMA_MOE_SKIP_GRAPH");
+        cparams.moe_skip_tau    = LLAMA_MOE_SKIP_TAU ? std::clamp((float) atof(LLAMA_MOE_SKIP_TAU), 0.0f, 1.0f) : 0.0f;
+        cparams.moe_skip_always = LLAMA_MOE_SKIP_ALWAYS ? (atoi(LLAMA_MOE_SKIP_ALWAYS) != 0) : false;
+        cparams.moe_skip_scale  = cparams.moe_skip_always ? 1.0f : 0.0f; // the MoE cache starts at its full size, see moe_cache_resize()
+        cparams.moe_skip_graph  = LLAMA_MOE_SKIP_GRAPH ? (atoi(LLAMA_MOE_SKIP_GRAPH) != 0) : false;
+
+        // without the MoE cache nothing is skipped
+        if (cparams.moe_skip_tau > 0.0f && hparams.n_expert > 0 && (cparams.moe_cache_size > 0 || cparams.moe_skip_graph)) {
+            const bool any_size = cparams.moe_skip_always || cparams.moe_skip_graph;
+            LLAMA_LOG_WARN("%s: MoE expert skipping enabled (tau = %.3f%s) - the output is not the exact output of the model%s\n", __func__,
+                cparams.moe_skip_tau, cparams.moe_skip_graph ? ", all graphs" : cparams.moe_skip_always ? ", any cache size" : "",
+                any_size ? "" : " while the MoE cache is smaller than its full size");
+        }
+    }
+
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
 
@@ -4321,10 +4339,18 @@ size_t llama_context::moe_cache_resize(size_t size) {
     // Release the old banks first so a resize only needs one cache's worth of VRAM.
     moe_cache.reset();
     moe_cache_size_req = 0;
+    cparams.moe_skip_scale = cparams.moe_skip_always ? 1.0f : 0.0f;
     if (size > 0) {
         try {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, size, cparams.moe_cache_cpu_share);
             moe_cache_size_req = size;
+            // a smaller cache has more misses, so expert skipping gains more: the share grows with the part of the cache that was given back
+            if (!cparams.moe_skip_always) {
+                cparams.moe_skip_scale = 1.0f - (float) size/cparams.moe_cache_size;
+                if (cparams.moe_skip_tau > 0.0f && !cparams.moe_skip_graph) {
+                    LLAMA_LOG_INFO("%s: MoE expert skipping: scale = %.3f\n", __func__, cparams.moe_skip_scale);
+                }
+            }
             // the compute buffers do not shrink, so the new cache borrows the same part of them
             for (const auto & [backend, borrow_size] : moe_cache_borrow_size) {
                 moe_cache->borrow_set_size(backend, borrow_size);
