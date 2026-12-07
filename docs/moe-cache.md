@@ -45,6 +45,8 @@ On Windows, the OS can evict an idle server's GPU memory without lowering its bu
 
 Use a physical batch size of at least 64 (`-ub 64` or higher). With a smaller batch, the first decode after releasing the cache can enlarge the GPU compute buffer. Each resize rewrites the trace file when `LLAMA_MOE_CACHE_TRACE` is set and recreates the read threads and buffers when direct I/O is active.
 
+The cache also keeps experts in the part of the GPU compute buffer that only large batches use. A cache that is released completely cannot do that. With a small minimum, for example `--moe-cache-min-mib 128`, the compute buffer still holds experts while another program has the rest of the memory. On one 12 GB GPU this gave 49-53 t/s instead of 40-44 t/s next to a program that took 4 GiB. The cost was one pause of 1.5-2.7 seconds in the output while the cache shrank.
+
 | Environment variable | Effect |
 |---|---|
 | `LLAMA_MOE_CACHE_ELASTIC_PROBE` | Budget source. Defaults to `dxgi` on Windows. For testing, `file:<path>` reads `budget_mib`, `usage_mib`, `shared_mib` and an optional `target_mib` override as one `key=value` per line. The shared value is for diagnostics only. |

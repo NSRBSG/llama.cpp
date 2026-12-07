@@ -359,6 +359,8 @@ private:
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
     size_t moe_cache_size_req = 0;
+    // the part of each compute buffer that the MoE cache borrows, a rebuilt cache borrows it again
+    std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_size;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

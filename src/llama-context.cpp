@@ -857,6 +857,8 @@ void llama_context::sched_reserve() {
     // without memory, decode() runs only encoder graphs, which do not keep the banks
     std::vector<std::pair<ggml_backend_t, size_t>> borrow_need;
     if (sched_created && moe_cache && memory && !model.no_alloc() && !cparams.training) {
+        // while the cache is released there is nothing to measure: the sizes of the last scheduler stay, the margin covers the difference
+        moe_cache_borrow_size.clear();
         borrow_need = moe_cache_borrow_reserve(mctx.get());
     }
 
@@ -908,6 +910,7 @@ void llama_context::sched_reserve() {
         LLAMA_LOG_INFO("%s: %s compute buffer = %.2f MiB, the small ubatches need %.2f MiB + %.2f MiB margin\n", __func__,
                 ggml_backend_name(backend), have/1024.0/1024.0, need/1024.0/1024.0, margin/1024.0/1024.0);
         moe_cache->borrow_set_size(backend, have > need + margin ? have - need - margin : 0);
+        moe_cache_borrow_size.emplace_back(backend, have > need + margin ? have - need - margin : 0);
     }
 
     // reserve with tg (token generation) graph to get the number of splits and nodes
@@ -4322,6 +4325,10 @@ size_t llama_context::moe_cache_resize(size_t size) {
         try {
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, size, cparams.moe_cache_cpu_share);
             moe_cache_size_req = size;
+            // the compute buffers do not shrink, so the new cache borrows the same part of them
+            for (const auto & [backend, borrow_size] : moe_cache_borrow_size) {
+                moe_cache->borrow_set_size(backend, borrow_size);
+            }
         } catch (const std::exception & e) {
             LLAMA_LOG_WARN("%s: failed to rebuild MoE cache (%zu bytes): %s\n", __func__, size, e.what());
         }

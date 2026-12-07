@@ -1736,6 +1736,27 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                     fail_borrow("(fills)");
                                 }
                             }
+                            // a cache that a resize builds again borrows the same layers
+                            llama_context * lctx_borrow = model_and_ctx_dev.second.get();
+                            std::vector<llama_moe_cache_borrow_info> infos;
+                            for (ggml_backend_dev_t dev : dc.devs) {
+                                infos.push_back(llama_get_moe_cache_borrow_info(lctx_borrow, dev));
+                            }
+                            llama_moe_cache_resize(lctx_borrow, 0);
+                            bool resize_ok = llama_moe_cache_resize(lctx_borrow, dc.moe_cache_size) > 0;
+                            for (size_t i = 0; i < dc.devs.size(); ++i) {
+                                const llama_moe_cache_borrow_info info = llama_get_moe_cache_borrow_info(lctx_borrow, dc.devs[i]);
+                                resize_ok = resize_ok && info.n_layers == infos[i].n_layers && info.n_slots == infos[i].n_slots;
+                            }
+                            // a smaller cache (1296 of 1536 KiB) keeps fewer layers, so the compute buffer gets at least as many as before
+                            // the checks below decode with this cache
+                            if (dc.devs.size() == 1) {
+                                resize_ok = resize_ok && llama_moe_cache_resize(lctx_borrow, dc.moe_cache_size/32*27) > 0;
+                                resize_ok = resize_ok && llama_get_moe_cache_borrow_info(lctx_borrow, dc.devs[0]).n_layers >= infos[0].n_layers;
+                            }
+                            if (!resize_ok) {
+                                fail_borrow("(resize)");
+                            }
                         }
 
                         // chunked decode matches a single batch only with causal attention over a memory
